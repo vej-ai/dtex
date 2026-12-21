@@ -54,7 +54,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any
@@ -461,6 +461,53 @@ def ensure_schema(conn: BQConn, stream: StreamMeta) -> None:
     if added:
         existing.schema = new_fields
         client.bq.update_table(existing, ["schema"])
+
+
+# BigQuery reports a column's type under either its legacy or its standard
+# SQL name, depending on how the table was created. There is no JSON entry on
+# purpose: this destination lands a dtex JSON field as a STRING column (see
+# ``ddl.bq_schema_field``), so a STRING column reads back as STRING, which
+# writes the same way, and a native JSON column is one it cannot write to.
+_BQ_TYPE_TO_FIELD_TYPE: dict[str, FieldType] = {
+    "STRING": FieldType.STRING,
+    "INTEGER": FieldType.INTEGER,
+    "INT64": FieldType.INTEGER,
+    "FLOAT": FieldType.FLOAT,
+    "FLOAT64": FieldType.FLOAT,
+    "BOOLEAN": FieldType.BOOLEAN,
+    "BOOL": FieldType.BOOLEAN,
+    "TIMESTAMP": FieldType.TIMESTAMP,
+    "DATE": FieldType.DATE,
+    "BYTES": FieldType.BYTES,
+}
+
+
+@destination.column_types
+def column_types(conn: BQConn, stream: StreamMeta) -> Mapping[str, FieldType | None]:
+    """The types of the columns ``stream``'s table already has.
+
+    The engine asks when a batch brings a new column whose values are all
+    NULL, so nothing in the batch says what type it is. Answering with the
+    existing column's type keeps the staging table and the target in step;
+    adding the column as STRING instead makes every later MERGE of a real
+    value fail with "Value of type BOOL cannot be assigned to ..., which
+    has type STRING".
+
+    A column whose type has no dtex equivalent (NUMERIC, DATETIME, native
+    JSON, a REPEATED field, ...) maps to ``None``. A table that does not exist
+    yields an empty mapping.
+    """
+    validate_identifier(stream.table, kind="table")
+    existing = _get_table_or_none(conn, stream.table)
+    if existing is None:
+        return {}
+    types: dict[str, FieldType | None] = {}
+    for f in existing.schema:
+        if str(getattr(f, "mode", "") or "").upper() == "REPEATED":
+            types[f.name] = None
+        else:
+            types[f.name] = _BQ_TYPE_TO_FIELD_TYPE.get(str(f.field_type).upper())
+    return types
 
 
 def _get_table_or_none(conn: BQConn, table_name: str) -> Any | None:

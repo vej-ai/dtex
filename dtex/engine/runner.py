@@ -67,7 +67,7 @@ from dtex.engine import config as cfg
 from dtex.engine import configs as cfgs
 from dtex.engine import discovery as disc
 from dtex.engine.logger import Redactor, RunLog, build_logger
-from dtex.engine.normalize import DRIFT_NEW_COLUMN, normalize_batch
+from dtex.engine.normalize import DRIFT_NEW_COLUMN, DRIFT_UNTYPED_COLUMN, normalize_batch
 from dtex.registry import compute_injection
 from dtex.secrets import load_project_plugins
 from dtex.types import (
@@ -298,17 +298,30 @@ def _infer_field_type(value: Any) -> FieldType:
     return FieldType.STRING
 
 
-def _infer_schema(first_batch: Batch) -> Schema:
-    """Infer a :class:`Schema` from a stream's first batch — docs/02 §Normalize."""
+def _infer_schema(first_batch: Batch, *, skip_untyped: bool = False) -> Schema:
+    """Infer a :class:`Schema` from a stream's first batch — docs/02 §Normalize.
+
+    ``skip_untyped`` leaves out a column whose every value in the batch is
+    ``None``: nothing in the batch says what its type is. The caller passes it
+    when the destination can report its column types, so the per-batch
+    evolution step resolves such a column instead (see
+    ``_evolve_for_new_columns``).
+    """
     columns: list[str] = []
     types: dict[str, FieldType] = {}
+    untyped: set[str] = set()
     for record in first_batch:
         for key, value in record.items():
             if key not in types:
                 columns.append(key)
                 types[key] = _infer_field_type(value)
+                if value is None:
+                    untyped.add(key)
             elif types[key] is FieldType.STRING and value is not None:
                 types[key] = _infer_field_type(value)
+                untyped.discard(key)
+    if skip_untyped:
+        columns = [c for c in columns if c not in untyped]
     return Schema(fields=tuple(Field(name=c, type=types[c]) for c in columns))
 
 
@@ -804,6 +817,12 @@ def _resolve_destination_hooks(
     mbr = registry.hook("min_batch_rows")
     if mbr is not None:
         hooks["min_batch_rows"] = mbr.func
+    # Optional hook: the types of the columns a stream's table already has.
+    # Absent ⇒ a new column whose values are all NULL is typed STRING, as
+    # before (see ``_evolve_for_new_columns``).
+    ct = registry.hook("column_types")
+    if ct is not None:
+        hooks["column_types"] = ct.func
     return hooks, capabilities
 
 
@@ -1177,7 +1196,7 @@ def _run_one_stream(
             _check_strict_schema(stream_def, stream_def.schema, first_batch)
         resolved_schema = stream_def.schema
     elif first_batch is not None:
-        resolved_schema = _infer_schema(first_batch)
+        resolved_schema = _infer_schema(first_batch, skip_untyped="column_types" in hooks)
     else:
         resolved_schema = stream_def.schema if stream_def.schema is not None else Schema()
 
@@ -1303,30 +1322,81 @@ def _run_one_stream(
     # the destination's transaction rolls back any partial load — same
     # crash-safety guarantee as a write_batch failure. See
     # :mod:`dtex.engine.normalize` for the per-FieldType rules.
-    def _evolve_for_new_columns(batch: Batch) -> None:
+    # The destination's own column types, read at most once per stream and
+    # only when a batch brings a new column with no value to infer from.
+    destination_types_cell: list[Mapping[str, FieldType | None] | None] = [None]
+
+    def _destination_types() -> Mapping[str, FieldType | None]:
+        cached = destination_types_cell[0]
+        if cached is None:
+            cached = dict(hooks["column_types"](conn, meta_cell[0]))
+            destination_types_cell[0] = cached
+        return cached
+
+    def _evolve_for_new_columns(batch: Batch) -> Batch:
         """Grow the schema + re-ensure the table for any NEW column in ``batch``.
 
         The resolved schema is fixed from the first batch; a later batch may
         carry a column that never existed. Without this the destination's
         table (created for the first-batch columns) rejects the write
         (``BinderException`` on DuckDB, ``Unrecognized name`` on a BigQuery
-        MERGE). New columns are inferred (STRING when the sampled value is
-        None), appended to the schema, and ``ensure_schema`` is called again so
-        the destination adds them. Reported as drift so the operator sees the
-        source grew. Only meaningful under lenient drift — under ``fail`` we
-        also evolve (a new column is additive, not a value contradiction), but
-        it is still reported.
+        MERGE). New columns are inferred, appended to the schema, and
+        ``ensure_schema`` is called again so the destination adds them.
+        Reported as drift so the operator sees the source grew. Only
+        meaningful under lenient drift — under ``fail`` we also evolve (a new
+        column is additive, not a value contradiction), but it is still
+        reported.
+
+        A new column whose every value in the batch is ``None`` has no type to
+        infer. Typing it STRING pins that type in the destination for good,
+        and the first real value of another type then fails the write (a
+        MERGE cannot assign a BOOL or TIMESTAMP to a STRING column). So when
+        the destination has the optional ``column_types`` hook:
+
+        * the column already exists there ⇒ its existing type is used, and
+          the NULLs are written as usual;
+        * it does not exist yet ⇒ it is left out of this batch and added by
+          the first batch that carries a value for it. Nothing is lost: the
+          rows written meanwhile read NULL for a column that is not there.
+
+        Without the hook the column is typed STRING, as before. Returns the
+        batch to write, with any left-out column removed from its records.
         """
         known = set(schema_cell[0].names)
         new_types: dict[str, FieldType] = {}
+        untyped: set[str] = set()
         for record in batch:
             for key, value in record.items():
                 if key not in known and key not in new_types:
                     new_types[key] = _infer_field_type(value)
+                    if value is None:
+                        untyped.add(key)
                 elif key in new_types and new_types[key] is FieldType.STRING and value is not None:
                     new_types[key] = _infer_field_type(value)
+                    untyped.discard(key)
+        left_out: set[str] = set()
+        if untyped and "column_types" in hooks:
+            existing_types = _destination_types()
+            for name in sorted(untyped):
+                existing_type = existing_types.get(name)
+                if existing_type is not None:
+                    new_types[name] = existing_type
+                    continue
+                del new_types[name]
+                left_out.add(name)
+                drift_reporter(
+                    name,
+                    DRIFT_UNTYPED_COLUMN,
+                    f"column {name!r} appeared in the source with only NULL values; "
+                    "it is added once a value shows its type",
+                )
+        if left_out:
+            batch = [
+                {key: value for key, value in record.items() if key not in left_out}
+                for record in batch
+            ]
         if not new_types:
-            return
+            return batch
         added = tuple(Field(name=n, type=t) for n, t in new_types.items())
         schema_cell[0] = Schema(fields=schema_cell[0].fields + added)
         meta_cell[0] = StreamMeta.from_stream_def(
@@ -1339,6 +1409,7 @@ def _run_one_stream(
                 DRIFT_NEW_COLUMN,
                 f"column {name!r} appeared in the source (inferred {ftype.value})",
             )
+        return batch
 
     def _load_batch(batch: Batch) -> None:
         """Evolve for new columns, normalize, write, then heartbeat + flush.
@@ -1349,7 +1420,7 @@ def _run_one_stream(
         nonlocal rows_extracted, rows_loaded
         rows_extracted += len(batch)
         batch = _dedupe_merge_batch(batch, stream_def, log)
-        _evolve_for_new_columns(batch)
+        batch = _evolve_for_new_columns(batch)
         normalized = normalize_batch(
             batch, schema_cell[0], policy=drift_policy, on_drift=drift_reporter
         )

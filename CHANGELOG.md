@@ -10,6 +10,8 @@ For what is *planned* — versus what has shipped — see
 
 ## Unreleased
 
+## 0.22.0 — 2026-12-21
+
 ### Fixed
 
 - A new column whose first values are all NULL is no longer pinned to

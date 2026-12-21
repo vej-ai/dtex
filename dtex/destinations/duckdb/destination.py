@@ -37,7 +37,7 @@ raw ``duckdb`` connection — see its docstring for why.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +49,7 @@ from dtex import (
     Batch,
     Capability,
     Config,
+    FieldType,
     LeaseRecord,
     LeaseStatus,
     RunRecord,
@@ -371,6 +372,46 @@ def _table_columns(conn: DuckConn, table: str) -> set[str] | None:
     if not rows:
         return None
     return {str(r[0]) for r in rows}
+
+
+_DUCKDB_TYPE_TO_FIELD_TYPE: dict[str, FieldType] = {
+    "VARCHAR": FieldType.STRING,
+    "BIGINT": FieldType.INTEGER,
+    "INTEGER": FieldType.INTEGER,
+    "DOUBLE": FieldType.FLOAT,
+    "BOOLEAN": FieldType.BOOLEAN,
+    "TIMESTAMP": FieldType.TIMESTAMP,
+    "TIMESTAMP WITH TIME ZONE": FieldType.TIMESTAMP,
+    "DATE": FieldType.DATE,
+    "JSON": FieldType.JSON,
+    "BLOB": FieldType.BYTES,
+}
+
+
+@destination.column_types
+def column_types(conn: DuckConn, stream: StreamMeta) -> Mapping[str, FieldType | None]:
+    """The types of the columns ``stream``'s table already has.
+
+    The engine asks when a batch brings a new column whose values are all
+    NULL, so it can keep the existing column's type instead of guessing
+    STRING. A native type with no dtex equivalent maps to ``None``; a table
+    that does not exist yields an empty mapping.
+    """
+    table = stream.table
+    validate_identifier(table, kind="table")
+    if conn.dataset is None:
+        rows = conn.conn.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_name = ? AND table_schema = current_schema()",
+            [table],
+        ).fetchall()
+    else:
+        rows = conn.conn.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_name = ? AND table_schema = ?",
+            [table, conn.dataset],
+        ).fetchall()
+    return {str(name): _DUCKDB_TYPE_TO_FIELD_TYPE.get(str(dtype).upper()) for name, dtype in rows}
 
 
 # --------------------------------------------------------------------------

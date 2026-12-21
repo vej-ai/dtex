@@ -273,6 +273,10 @@ def test_destination_full_hook_set_registers() -> None:
         def min_batch_rows(config):  # type: ignore[no-untyped-def]
             return 10_000
 
+        @destination.column_types
+        def column_types(conn, stream):  # type: ignore[no-untyped-def]
+            return {}
+
         @destination.read_leases
         def read_leases(conn, connector):  # type: ignore[no-untyped-def]
             return []
@@ -628,10 +632,12 @@ def test_constants_are_consistent() -> None:
     assert STREAM_INJECTABLES == frozenset(
         {"config", "state", "cursor", "log", "stream_def"}
     )
-    # Sixteen hooks: 11 as of stage 8e + the four batched lease hooks
-    # (read + acquire/heartbeat/release, docs/05 §5.5) + min_batch_rows.
-    assert len(DESTINATION_HOOKS) == 16
+    # Seventeen hooks: 11 as of stage 8e + the four batched lease hooks
+    # (read + acquire/heartbeat/release, docs/05 §5.5) + min_batch_rows
+    # + column_types.
+    assert len(DESTINATION_HOOKS) == 17
     assert "min_batch_rows" in DESTINATION_HOOKS
+    assert "column_types" in DESTINATION_HOOKS
     assert "transaction" in DESTINATION_HOOKS
     assert "write_run_record" in DESTINATION_HOOKS
     assert "max_concurrent_writes" in DESTINATION_HOOKS

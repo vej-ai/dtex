@@ -165,6 +165,8 @@ dtex uses a small, **portable type system**. Connectors never emit native wareho
 
 If a stream does not declare a schema, dtex **infers** one from the first batch and treats every field as nullable. Inference is convenient for prototyping but a declared schema is recommended for production — it makes schema drift a *decision*, not an accident.
 
+A column whose values are all `NULL` carries no type to infer. This applies to an undeclared column of a declared stream as much as to a schemaless one. When the destination implements the optional `column_types` hook (BigQuery and DuckDB do), dtex does not guess: a column the table already has keeps its type, and a column the table does not have is left out and added by the first batch that carries a value for it (run-log drift kind `untyped_column`). Rows written before that read `NULL` for it either way. Without the hook the column is typed `STRING`, which pins that type in the destination.
+
 ### 3.2 Schema evolution policy
 
 dtex keeps schema evolution deliberately minimal. The default policy:

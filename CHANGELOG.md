@@ -10,6 +10,32 @@ For what is *planned* — versus what has shipped — see
 
 ## Unreleased
 
+### Fixed
+
+- A new column whose first values are all NULL is no longer pinned to
+  `STRING`. The engine typed such a column `STRING` and the destination added
+  it that way; once the source sent a real boolean, timestamp or number,
+  every write failed (BigQuery: `Value of type BOOL cannot be assigned to
+  ..., which has type STRING`) until the column was replaced by hand. With a
+  destination that implements the new `column_types` hook, a new all-NULL
+  column now keeps the type of the existing destination column, or, when the
+  table does not have it yet, is left out and added by the first batch that
+  carries a value. The same rule applies to the first-batch inference of a
+  stream with no declared schema. Reported in the run log as the new drift
+  kind `untyped_column`.
+
+### Added
+
+- Optional destination hook `@destination.column_types(conn, stream)`,
+  implemented for BigQuery and DuckDB: the types of the columns a stream's
+  table already has. Destinations without it behave as before.
+
+### Changed
+
+- A column that has only ever been NULL no longer appears in a newly created
+  BigQuery or DuckDB table until it gets a value. Existing columns are not
+  touched.
+
 ## 0.21.1 — 2026-11-17
 
 ### Changed

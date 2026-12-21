@@ -901,6 +901,46 @@ def test_ensure_schema_additively_adds_new_column(
     assert any(f.name == "amount" for f in updated_table.schema)
 
 
+def test_column_types_reports_existing_columns(
+    bigquery_destination: LoadedConnector,
+    fake_bq: _FakeBigQueryModule,
+    fake_gcs: type[_FakeStorageClient],
+) -> None:
+    """column_types maps the table's columns back to dtex types.
+
+    The engine uses it to type a new column whose values are all NULL: an
+    existing column keeps its type instead of being re-guessed as STRING.
+    """
+    conn = _open_with_fakes(bigquery_destination)
+    hooks = _hooks(bigquery_destination)
+
+    # No table yet: nothing to report.
+    assert hooks["column_types"](conn, _events_meta()) == {}
+
+    evolved_schema = Schema(
+        fields=(
+            *_events_meta().schema.fields,
+            Field(name="is_verified", type=FieldType.BOOLEAN),
+            Field(name="expires_at", type=FieldType.TIMESTAMP),
+        )
+    )
+    meta = StreamMeta(
+        table="events",
+        write_disposition=WriteDisposition.APPEND,
+        schema=evolved_schema,
+    )
+    hooks["ensure_schema"](conn, meta)
+
+    types = hooks["column_types"](conn, meta)
+    assert types["is_verified"] is FieldType.BOOLEAN
+    assert types["expires_at"] is FieldType.TIMESTAMP
+    assert types["_dtex_synced_at"] is FieldType.TIMESTAMP
+    for f in _events_meta().schema.fields:
+        # A dtex JSON field lands as a STRING column, and reads back as one.
+        expected = FieldType.STRING if f.type is FieldType.JSON else f.type
+        assert types[f.name] is expected
+
+
 def test_ensure_schema_idempotent_when_table_unchanged(
     bigquery_destination: LoadedConnector,
     fake_bq: _FakeBigQueryModule,
@@ -1873,6 +1913,7 @@ def test_engine_resolves_destination_hooks_without_transaction(
         "release_leases",
         "max_concurrent_writes",
         "min_batch_rows",
+        "column_types",
     }
     assert set(hooks) == expected
     assert "transaction" not in hooks

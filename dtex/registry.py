@@ -385,12 +385,13 @@ DESTINATION_HOOKS: frozenset[str] = frozenset(
         "write_run_record",
         "max_concurrent_writes",
         "min_batch_rows",
+        "column_types",
         "close",
     }
 )
 """Every valid ``@destination.*`` hook name — docs/03 §3.4, docs/05 §1.
 
-Sixteen hooks. ``@destination.<anything-else>`` (e.g. a ``write_batchs`` typo)
+Seventeen hooks. ``@destination.<anything-else>`` (e.g. a ``write_batchs`` typo)
 raises :class:`AttributeError` at import time.
 
 ``read_leases`` / ``acquire_leases`` / ``heartbeat_leases`` /
@@ -429,6 +430,15 @@ small page per batch does not pay that cost per page. Buffers are written the
 moment the threshold is reached (no read-ahead), so state flushes keep their
 commit-after-write meaning. Absent or ``0`` ⇒ every source batch is written as
 yielded.
+
+``column_types`` is an *optional* hook: ``column_types(conn, stream)`` returns
+the columns the stream's table already has, each mapped to its
+:class:`~dtex.types.FieldType` (``None`` for a native type with no dtex
+equivalent; an empty mapping when the table does not exist). The engine calls
+it at most once per stream, and only when a batch brings a new column whose
+values are all ``None``: it then uses the existing column's type, or leaves a
+column the table does not have out until a value shows its type. Absent ⇒
+such a column is typed STRING.
 
 ``max_concurrent_writes`` is an *optional* hook (stage 8e): when present,
 the engine reads it (with the resolved destination :class:`~dtex.types.Config`)
